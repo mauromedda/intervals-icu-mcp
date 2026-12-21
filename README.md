@@ -1,13 +1,45 @@
 # intervals-icu-mcp
 
-An independent, single-owner training assistant for Intervals.icu. Review activities, recovery
-and calendar plans from a [Model Context Protocol](https://modelcontextprotocol.io/) client.
-**Writes require `"confirm": true` on each call.** Run it yourself or see the
-[official Intervals MCP Connector](https://www.intervals.icu/connector/).
+Review training and plan workouts from a [Model Context Protocol](https://modelcontextprotocol.io/)
+client. This independent binary has two modes for **one owner**:
 
-## Build and check offline
+- **[Local](#local-rest-tools-over-stdio)** (default): discover 11 tools without an account.
+  Live calls use the REST API. Writes require `"confirm": true` on each call.
+- **[Official](#official-connector-over-stdio)** (`--backend official`): use the tools the
+  [Intervals.icu Connector](https://www.intervals.icu/connector/) makes available to your account.
+  Requires Supporter and separate OAuth sign-in. Some changes take effect immediately.
 
-Use current stable Rust and Cargo (edition 2024), a C toolchain and CMake. From the checkout:
+Require human approval for changes in either mode. If your client supports remote OAuth, you can
+also [connect it directly](docs/official-connector.md) alongside local, without the adapter.
+
+## Install a prebuilt binary
+
+Check [GitHub Releases](https://github.com/mauromedda/intervals-icu-mcp/releases) for a published
+tag. If none suits your system, [build from source](#build-from-source). Download `SHA256SUMS`
+and one **`intervals-icu-mcp-<tag>-<target>.<extension>`** from the same release, not a source
+archive. The tag includes the `v` (for example `v0.2.0`).
+
+| System | Intel / x64 target | ARM64 target | Extension |
+| --- | --- | --- | --- |
+| macOS | `x86_64-apple-darwin` | `aarch64-apple-darwin` (Apple Silicon) | `tar.gz` |
+| Linux (glibc) | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` | `tar.gz` |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` | `zip` |
+
+1. Replace `ARCHIVE` with your filename: run `shasum -a 256 ARCHIVE` on macOS, `sha256sum ARCHIVE`
+   on Linux or `Get-FileHash -Algorithm SHA256 ARCHIVE` in PowerShell. **Stop unless the hash
+   matches the line for that exact file in `SHA256SUMS`**. This checks integrity, not authorship.
+2. Extract the archive and keep `intervals-icu-mcp` (Windows: `intervals-icu-mcp.exe`) in a
+   private, stable location. Run it with `--version` and `--help`. If the OS blocks an unsigned
+   binary, build from source instead of disabling protections. See `docs/releases.md` in the archive
+   for installation commands and the [repository](https://github.com/mauromedda/intervals-icu-mcp)
+   for the full client guides.
+3. Set your client's `command` to the **absolute path**, not `~` or a shell alias. On Windows,
+   use e.g. `"C:\\Tools\\intervals-icu-mcp.exe"` in JSON or TOML. GUI apps may not inherit `PATH`.
+
+## Build from source
+
+Use current stable Rust and Cargo (edition 2024), a C toolchain and CMake. On Windows use MSVC
+with the Windows SDK and NASM (x64) or clang-cl (ARM64). From a trusted checkout:
 
 ```sh
 cargo build --release --locked
@@ -15,13 +47,42 @@ cargo build --release --locked
 cargo test --locked --test stdio default_stdio_discovers_all_tools_and_calls_the_catalog
 ```
 
-The test starts the binary and inspects a calendar operation without credentials or API requests.
-Cargo may download dependencies first. Optional install: `cargo install --path . --locked`.
+The test inspects a calendar operation without credentials or API requests. Cargo may download
+dependencies first. Use the absolute path under `target/release` (add `.exe` on Windows) or
+install with `cargo install --path . --locked`.
 
-## Connect Codex CLI over stdio
+## Official Connector over stdio
+
+1. In a **private terminal**, run `intervals-icu-mcp login` yourself, using the executable's
+   full path if needed. Open the private link on the same computer, review permissions and wait
+   for success. Never put this command in an MCP config or share the link. The grant is saved in
+   macOS Keychain, Windows Credential Manager or Linux Secret Service in your desktop session.
+2. Have the client launch `intervals-icu-mcp --backend official` as the same OS user. For example,
+   merge this into Codex's `~/.codex/config.toml`, replacing the path. Don't add REST keys,
+   HTTP bearer tokens or plaintext credentials. This mode is **stdio only** on the client side.
+
+   ```toml
+   [mcp_servers.intervals_official]
+   command = "/absolute/path/to/intervals-icu-mcp"
+   args = ["--backend", "official"]
+   ```
+
+3. Restart the client and inspect `/mcp`. If available, try `get_status` on `intervals_official`.
+   Discovery and calls contact Intervals.icu. The [tool inventory](docs/official-connector.md#official-tool-inventory-and-local-alternatives)
+   documents **43 athlete + 23 coach + optional `send_feedback`** names. Live discovery, role,
+   consent and client capabilities determine what works. These are not local REST aliases; the
+   adapter forwards the provider's tools and prompts, not the local `confirm` rule.
+
+Near expiry the adapter attempts to refresh a saved grant at startup, not during a session.
+If a session expires, restart it. If refresh fails, sign in again. For sign-out, stop the adapter,
+run `intervals-icu-mcp logout` and revoke access in Intervals.icu **Settings → connected apps**.
+Logout only clears this binary's local grant. See [sign-in and troubleshooting](docs/connector-login.md).
+
+## Local REST tools over stdio
 
 Merge [this example](examples/clients/codex.toml) into `~/.codex/config.toml` using your binary's
-**absolute path**. Codex launches it without arguments. See the [guide for all eight clients](docs/clients.md).
+**absolute path**. Codex launches it without arguments (equivalent to `--backend local`).
+See the [guide for all eight clients](docs/clients.md).
 
 ```toml
 [mcp_servers.intervals]
@@ -119,7 +180,7 @@ and review the exact call.
 3. Repeat `list_events` with the same arguments. Match the note and returned ID. On timeout, check
    the calendar before retrying to avoid duplicates.
 
-## Coverage and HTTP
+## Local coverage and HTTP
 
 The [catalog](data/catalog.json) tracks **154 operations** from the [official OpenAPI document](https://intervals.icu/api/v1/docs)
 (API v1.0.0, OpenAPI 3.0.1): **80 reads**, **56 guarded** (including some POST downloads and a
@@ -130,8 +191,18 @@ local policy decisions, not guarantees of account access. See [coverage and sour
 `./target/release/intervals-icu-mcp --transport http --port 8000` serves Streamable HTTP
 only on loopback at `http://127.0.0.1:8000/mcp`.
 Configure either a separate random `INTERVALS_MCP_TOKEN` for a local backend **or** owner-bound
-OAuth with an external issuer and HTTPS proxy. MCP authorization is separate from Intervals.icu
-credentials. Follow the [HTTP guide](docs/http.md); no hosted service is included.
+OAuth with an external issuer and HTTPS proxy. This listener serves only the local REST backend.
+Its authentication is separate from REST and Connector credentials. Follow the [HTTP guide](docs/http.md).
+
+## Troubleshooting
+
+- **Waiting in the terminal?** With no arguments the binary waits for MCP input. Let the client
+  start it. For missing servers check the executable path, permissions and config, then restart.
+- **Sign-in or discovery failed?** Unlock the desktop keyring and check direct HTTPS access.
+  For missing official tools check subscription, permissions and client filters. Never retry a
+  denied action through another backend. After a transport error verify pending changes before retrying.
+- **Only local live reads fail?** Check that the launching client supplies exactly one REST
+  credential. `login` is only for the official Connector and never switches the default backend.
 
 ## Data handling
 
@@ -156,5 +227,6 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
 
-Tests exercise real stdio and authenticated loopback HTTP with a **mock Intervals.icu API**.
-They don't verify live accounts or vendor clients. See [decisions and limitations](docs/decisions.md).
+Tests exercise stdio, authenticated loopback HTTP, OAuth fixtures and a mock Connector with
+synthetic tools. They don't verify live accounts, OS keyrings or vendor clients. See
+[decisions and limitations](docs/decisions.md).

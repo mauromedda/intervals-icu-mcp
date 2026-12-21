@@ -1,5 +1,7 @@
 mod catalog;
 mod client;
+mod connector_login;
+mod official;
 mod server;
 mod transport;
 
@@ -15,5 +17,5 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .with(Targets::new().with_target(env!("CARGO_CRATE_NAME"), LevelFilter::WARN))
         .try_init()?;
-    transport::run(server::IntervalsServer::new()).await
+    transport::run().await
 }
