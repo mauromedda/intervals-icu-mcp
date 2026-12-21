@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "intervals": {
+      "command": "/absolute/path/to/intervals-icu-mcp/target/release/intervals-icu-mcp",
+      "env": {"INTERVALS_API_KEY": "REPLACE_IN_PRIVATE_CONFIG_ONLY"}
+    }
+  }
+}

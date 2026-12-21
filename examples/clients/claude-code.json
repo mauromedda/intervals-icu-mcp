@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "intervals": {
+      "type": "stdio",
+      "command": "/absolute/path/to/intervals-icu-mcp/target/release/intervals-icu-mcp",
+      "env": {"INTERVALS_API_KEY": "${INTERVALS_API_KEY}"}
+    }
+  }
+}

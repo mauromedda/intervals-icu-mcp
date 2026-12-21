@@ -1,0 +1,3 @@
+[mcp_servers.intervals]
+command = "/absolute/path/to/intervals-icu-mcp/target/release/intervals-icu-mcp"
+env_vars = ["INTERVALS_API_KEY"]
