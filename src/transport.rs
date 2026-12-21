@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use rmcp::{
     ServerHandler, ServiceExt,
     service::QuitReason,
@@ -29,19 +29,41 @@ use rmcp::{
 };
 use tokio::net::TcpListener;
 
+use crate::{connector_login, official, server::IntervalsServer};
+
 #[derive(Parser)]
 #[command(
     name = "intervals-icu-mcp",
     version,
-    about = "Intervals.icu MCP server"
+    about = "Intervals.icu MCP server",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Use stdio or authenticated Streamable HTTP on 127.0.0.1.
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// Local REST catalog or personal official Connector (stdio only; run login first).
+    #[arg(long, value_enum, default_value_t = Backend::Local)]
+    backend: Backend,
+    /// Use stdio or, for the local backend, authenticated Streamable HTTP on 127.0.0.1.
     #[arg(long, value_enum, default_value_t = Transport::Stdio)]
     transport: Transport,
     /// Loopback port for HTTP only.
     #[arg(long, default_value = "8000")]
     port: NonZeroU16,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Sign in to the official Connector from a private terminal and save the grant in your OS keyring.
+    Login,
+    /// Clear the local Connector grant (does not revoke remote access).
+    Logout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Backend {
+    Local,
+    Official,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -50,11 +72,24 @@ enum Transport {
     Http,
 }
 
-pub async fn run<S>(server: S) -> Result<()>
-where
-    S: ServerHandler + Clone + Send + Sync + 'static,
-{
+pub async fn run() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(command) = cli.command {
+        return match command {
+            Command::Login => connector_login::login().await,
+            Command::Logout => connector_login::logout(),
+        };
+    }
+    if cli.backend == Backend::Official {
+        ensure!(
+            cli.transport == Transport::Stdio,
+            "the official backend supports stdio only; use --backend official --transport stdio"
+        );
+        let access_token = connector_login::access_token().await?;
+        return official::run(access_token).await;
+    }
+
+    let server = IntervalsServer::new();
     match cli.transport {
         Transport::Stdio => {
             let service = server
@@ -197,6 +232,8 @@ mod tests {
     #[test]
     fn cli_defaults_to_stdio_and_exposes_only_loopback_http() {
         let cli = Cli::try_parse_from(["intervals-icu-mcp"]).unwrap();
+        assert_eq!(cli.backend, Backend::Local);
+        assert!(cli.command.is_none());
         assert_eq!(cli.transport, Transport::Stdio);
         assert_eq!(cli.port.get(), 8000);
         let cli = Cli::try_parse_from(["mcp", "--transport", "http", "--port", "8888"]).unwrap();
@@ -219,6 +256,23 @@ mod tests {
                 kind
             );
         }
+    }
+
+    #[test]
+    fn login_and_logout_are_standalone_commands_not_server_modes() {
+        for command in ["login", "logout"] {
+            assert!(Cli::try_parse_from(["mcp", command]).is_ok());
+            for (flag, value) in [
+                ("--backend", "local"),
+                ("--backend", "official"),
+                ("--transport", "stdio"),
+                ("--port", "8000"),
+            ] {
+                assert!(Cli::try_parse_from(["mcp", flag, value, command]).is_err());
+                assert!(Cli::try_parse_from(["mcp", command, flag, value]).is_err());
+            }
+        }
+        assert!(Cli::try_parse_from(["mcp", "--backend", "unknown"]).is_err());
     }
 
     const TOKEN: &str = "sample-transport-credential-for-tests-only";

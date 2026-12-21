@@ -9,15 +9,18 @@ callback or separate authorization server is needed. If your MCP client supports
 
 1. Stop other instances using the official backend. In the terminal, run
    `intervals-icu-mcp login` **yourself**, not through a model, tool or MCP configuration.
+   Use the [installed binary's absolute path](../README.md#install-a-prebuilt-binary) if needed.
+   `login` and `logout` are standalone commands; omit `--backend`, `--transport` and `--port`.
 2. Open the private `https://mcp.intervals.icu/authorize` link printed on stderr in a browser
    **on the same computer**. Don't share the link, the callback URL or a terminal transcript.
    Review the account, permissions and data sharing before consenting. The only advertised scope
    is `intervals:read`; **that is not a guarantee of read-only access**. Some tools can make
    immediate changes. Require human approval for each change in your client.
 3. Wait for success in the terminal. Configure your MCP client to launch the binary with
-   arguments `--backend official` over **stdio**. Run it as the same OS user in the same desktop
-   session. No login link or sign-in tool is sent to the model. The default local REST backend
-   and its credentials are separate.
+   arguments `--backend official` over **stdio** ([example](../README.md#official-connector-over-stdio)).
+   Run it as the same OS user in the same desktop session. No login link or sign-in tool is sent
+   to the model. Signing in does not change the default local REST backend, and the HTTP listener
+   cannot serve the official adapter.
 
 ## Storage, expiry and sign-out
 

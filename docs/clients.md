@@ -1,8 +1,11 @@
 # Connect an MCP client
 
-For the official tools, [connect directly to Intervals.icu](official-connector.md) with OAuth as
-`intervals_official`. You can keep both connections. The instructions below are for `intervals`,
-this repository's Rust server with its local REST catalog.
+For the official tools, choose **one** `intervals_official` connection: [direct OAuth](official-connector.md)
+or the [personal stdio adapter](../README.md#official-connector-over-stdio). For the adapter, run
+[login](connector-login.md) separately, use `args` of `["--backend", "official"]` and omit the
+REST `env`/`env_vars` entries. You can keep `intervals` alongside it.
+
+The instructions below are for **`intervals`**, the default local REST backend.
 
 Use **stdio** for a client running on your computer. It starts the server; no listener or public
 URL is needed. Browser clients connect from their **backend**, not your browser. The HTTP examples
@@ -29,11 +32,10 @@ linked vendor instructions if menus or eligibility change.
 
 ## Local setup
 
-1. In a trusted checkout, run `cargo build --release --locked` with a Rust toolchain supporting
-   edition 2024. Replace `/absolute/path/to/intervals-icu-mcp/target/release/intervals-icu-mcp`
-   with the absolute path to the compiled binary. Alternatively, run `cargo install --path . --locked`
-   and use the installed binary's absolute path. Merge `intervals` into your existing config without
-   overwriting other servers. The executable takes **no arguments** for stdio.
+1. [Install a binary](../README.md#install-a-prebuilt-binary) or [build from source](../README.md#build-from-source).
+   Replace `/absolute/path/to/intervals-icu-mcp/target/release/intervals-icu-mcp` with its absolute
+   path. Merge `intervals` into your existing config without overwriting other servers.
+   Use **no arguments** for local stdio.
 2. For discovery alone, omit `env` or `env_vars`. For live calls, give the server **exactly one**
    Intervals.icu credential. Examples use `INTERVALS_API_KEY`.
    To use `INTERVALS_ACCESS_TOKEN`, swap the two names in the Bash example and replace the key

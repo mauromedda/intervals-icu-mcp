@@ -2,7 +2,12 @@
 
 For Intervals.icu's own tools, connect your MCP client **directly** to the
 [hosted connector](https://www.intervals.icu/connector/#connect). No binary, proxy or API key is
-needed. You can keep the [local Rust server](clients.md) as `intervals` alongside it.
+needed for this route. Alternatively, local clients can use the binary's
+[personal stdio adapter](../README.md#official-connector-over-stdio) with a
+[separate desktop sign-in](connector-login.md). Choose one route for `intervals_official`.
+Either can run alongside the [local REST backend](clients.md) as `intervals`.
+
+The setup below is for **direct OAuth**, not the binary's `login` command.
 
 - **Name:** `intervals_official` · **Transport:** Streamable HTTP · **Authentication:** OAuth
 - **URL:** `https://mcp.intervals.icu/mcp`
@@ -124,8 +129,8 @@ use the server's current discovery, schemas, consent and authorization decisions
 In the last column, `snake_case` names are local Rust tools. `camelCase` names are
 [REST operation IDs](coverage.md#operations), not MCP aliases. Inspect them with `describe_operation`;
 use `read_operation` or guarded `write_operation` only where allowed. Blocked IDs can't be run.
-These are related capabilities, **not** identical inputs, results or safeguards. The local server
-doesn't reproduce Intervals.icu's algorithms, coach permissions or approval flows.
+These are related capabilities, **not** identical inputs, results or safeguards. The local REST
+backend doesn't reproduce Intervals.icu's algorithms, coach permissions or approval flows.
 
 | Reference | Official names | Local Rust REST catalog: closest option or gap |
 | --- | --- | --- |
