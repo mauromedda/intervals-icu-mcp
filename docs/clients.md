@@ -1,5 +1,9 @@
 # Connect an MCP client
 
+For the official tools, [connect directly to Intervals.icu](official-connector.md) with OAuth as
+`intervals_official`. You can keep both connections. The instructions below are for `intervals`,
+this repository's Rust server with its local REST catalog.
+
 Use **stdio** for a client running on your computer. It starts the server; no listener or public
 URL is needed. Browser clients connect from their **backend**, not your browser. The HTTP examples
 use **Streamable HTTP** at `/mcp`, not legacy SSE.
