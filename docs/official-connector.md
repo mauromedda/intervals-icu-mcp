@@ -91,6 +91,24 @@ forward the WebUI sign-in token instead. **Check OAuth Discovery → Register Cl
 Enable **+ → Tools → intervals_official** in chat and complete sign-in in the same browser.
 If registration is unsupported or asks for static credentials, stop and use another client.
 
+## Personal stdio adapter limits
+
+`--backend official` uses a separate Connector grant and only the hosted endpoint above. It
+never serves HTTP, falls back to REST or approves changes. The provider's `tools/list` determines
+which tools you can use. Loopback tests cover all 67 documented names with synthetic schemas;
+we haven't verified live provider behavior or account permissions.
+
+- **MCP 2025-11-25:** Send `initialize`, answer any `ping` while waiting, then send
+  `notifications/initialized` after the reply. Use this handshake for legacy `task` parameters.
+  Each legacy POST response, including all its SSE events, is limited to 16 MiB.
+- **Stateless MCP 2026-07-28:** Include protocol version and client capabilities in each request's
+  `_meta`. If the first request isn't `server/discover`, the adapter runs that read-only probe
+  first and waits up to 15 seconds. It won't send the request if negotiation fails.
+- **Session limits:** The adapter accepts stdio lines up to 16 MiB and up to 128 pending POSTs.
+  It allows 15 seconds to connect and two seconds for session cleanup on exit. POSTs are never
+  automatically retried. If a session expires, restart the adapter; **verify any pending change
+  before trying again**.
+
 ## Verify access before using it
 
 - Inspect the server's actual tool list. If available, try: *Use only `intervals_official` to call
