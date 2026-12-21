@@ -7,17 +7,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::stream;
-use rmcp::transport::{StreamableHttpClientTransport, async_rw::AsyncRwTransport};
 use serde_json::{Value, json};
 use tokio::{
-    io::{
-        self, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
-    },
+    io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines},
     net::TcpListener,
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
+use tokio_util::io::SyncIoBridge;
 
 const TOKEN: &str = "synthetic.connector-grant+only/==";
 const VERSION: &str = "2025-11-25";
@@ -59,8 +57,8 @@ impl Exchange {
 // A real Streamable HTTP peer and newline-delimited stdio over an in-memory pipe.
 // Each HTTP request waits for the test to check its exact contents and supply a reply.
 struct Connector {
-    input: WriteHalf<DuplexStream>,
-    output: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    input: DuplexStream,
+    output: Lines<BufReader<DuplexStream>>,
     exchanges: mpsc::UnboundedReceiver<Exchange>,
     bridge: JoinHandle<anyhow::Result<()>>,
     server: JoinHandle<()>,
@@ -69,9 +67,14 @@ struct Connector {
 
 impl Connector {
     async fn start() -> Self {
+        Self::with_body_limit(16 * 1024 * 1024).await
+    }
+
+    async fn with_body_limit(limit: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, mut config) = super::settings(TOKEN).unwrap();
         config.uri = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        config.max_sse_event_size = limit;
         let (tx, exchanges) = mpsc::unbounded_channel();
         let app = Router::new().fallback(
             move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
@@ -88,12 +91,13 @@ impl Connector {
             },
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (stdio, peer) = io::duplex(16 * 1024);
-        let (read, write) = io::split(stdio);
-        let (output, input) = io::split(peer);
+        let (input, read) = io::duplex(16 * 1024);
+        let (output, write) = io::duplex(16 * 1024);
         let bridge = tokio::spawn(super::relay(
-            AsyncRwTransport::new_server(read, write),
-            StreamableHttpClientTransport::with_client(client, config),
+            SyncIoBridge::new(read),
+            SyncIoBridge::new(write),
+            client,
+            config,
             TOKEN,
         ));
         Self {
@@ -152,12 +156,14 @@ impl Connector {
         self.expect(&reply).await;
     }
 
-    async fn initialize(&mut self, capabilities: Value) -> Exchange {
+    async fn handshake(&mut self, capabilities: Value) -> Exchange {
         let request = json!({"jsonrpc":"2.0", "id":0, "method":"initialize", "params":{
             "protocolVersion":VERSION, "capabilities":capabilities, "clientInfo":{"name":"host","version":"2"}
         }});
         let reply = json!({"jsonrpc":"2.0", "id":0, "result":{
-            "protocolVersion":VERSION, "capabilities":{"tools":{"listChanged":true}},
+            "protocolVersion":VERSION, "capabilities":{
+                "tools":{"listChanged":true}, "tasks":{"requests":{"tools":{"call":{}}}}
+            },
             "serverInfo":{"name":"mock-connector","version":"3"}, "instructions":"Provider instructions",
             "_meta":{"fixture/identity":42}
         }});
@@ -167,6 +173,11 @@ impl Connector {
         self.expect(&reply).await;
         self.session = true;
         self.post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await
+    }
+
+    async fn initialize(&mut self, capabilities: Value) -> Exchange {
+        self.handshake(capabilities)
             .await
             .respond(StatusCode::ACCEPTED);
         self.http(Method::GET).await
@@ -418,4 +429,280 @@ fn endpoint_and_credentials_are_not_client_configurable() {
 #[tokio::test]
 async fn empty_stdio_needs_no_network_or_handshake() {
     Connector::start().await.finish(false).await;
+}
+
+#[tokio::test]
+async fn legacy_tasks_keep_discovery_metadata_and_call_parameters() {
+    let mut peer = Connector::start().await;
+    peer.initialize(json!({"tasks":{"list":{},"cancel":{}}}))
+        .await
+        .respond(StatusCode::METHOD_NOT_ALLOWED);
+    let mut entry = tool("get_status");
+    entry["execution"] = json!({"taskSupport":"required"});
+    peer.rpc(
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        json!({"tools":[entry]}),
+    )
+    .await;
+    let mut request = call(2, "get_status");
+    request["params"]["task"] = json!({"ttl":120000});
+    peer.rpc(
+        request,
+        json!({"task":{"taskId":"pending","status":"working","ttl":120000,
+        "createdAt":"2026-01-01T10:00:00Z","lastUpdatedAt":"2026-01-01T10:00:00Z"}}),
+    )
+    .await;
+    peer.finish(false).await;
+}
+
+fn modern_meta() -> Value {
+    json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientInfo":{"name":"host","version":"2"},
+        "io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}}})
+}
+
+impl Connector {
+    async fn first_stateless_request(&mut self, message: Value) -> Exchange {
+        self.send(&message).await;
+        let discover = self.http(Method::POST).await;
+        let probe: Value = serde_json::from_slice(&discover.body).unwrap();
+        assert_eq!(probe["method"], "server/discover");
+        assert_ne!(probe["id"], message["id"]);
+        assert_eq!(probe["params"], json!({"_meta":modern_meta()}));
+        discover.respond(Json(json!({"jsonrpc":"2.0","id":probe["id"],"result":{
+            "resultType":"complete", "supportedVersions":["2026-07-28"],
+            "capabilities":{"tools":{}}, "ttlMs":0, "cacheScope":"private"
+        }})));
+        let request = self.http(Method::POST).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap(),
+            message
+        );
+        request
+    }
+}
+
+#[tokio::test]
+async fn stateless_first_listing_forwards_sse_and_populates_the_sdk_header_cache() {
+    let mut peer = Connector::start().await;
+    let mut meta = modern_meta();
+    meta["progressToken"] = json!("listing");
+    let events = peer
+        .first_stateless_request(json!({"jsonrpc":"2.0","id":1,
+        "method":"tools/list", "params":{"_meta":meta}}))
+        .await
+        .sse();
+    let progress = json!({"jsonrpc":"2.0","method":"notifications/progress",
+        "params":{"progressToken":"listing", "progress":0.5}});
+    events.send(progress.clone()).unwrap();
+    peer.expect(&progress).await;
+    let mut entry = tool("get_status");
+    entry["inputSchema"]["properties"]["get_status"]["x-mcp-header"] = json!("status");
+    let list = json!({"jsonrpc":"2.0","id":1,"result":{"resultType":"complete",
+        "tools":[entry], "ttlMs":0, "cacheScope":"private"}});
+    events.send(list.clone()).unwrap();
+    peer.expect(&list).await;
+    let mut call = call(2, "get_status");
+    call["params"]["_meta"] = modern_meta();
+    let post = peer.post(call).await;
+    assert_eq!(post.headers["mcp-param-status"], "2");
+    let reply = json!({"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[]}});
+    post.respond(Json(reply.clone()));
+    peer.expect(&reply).await;
+    peer.finish(false).await;
+}
+
+#[tokio::test]
+async fn stateless_first_subscription_allows_other_requests_while_open() {
+    let mut peer = Connector::start().await;
+    let filter = json!({"toolsListChanged":true});
+    let events = peer
+        .first_stateless_request(json!({"jsonrpc":"2.0","id":1,
+        "method":"subscriptions/listen", "params":{"_meta":modern_meta(),"notifications":filter}}))
+        .await
+        .sse();
+    let ack = json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
+        "params":{"notifications":filter}});
+    events.send(ack.clone()).unwrap();
+    peer.expect(&ack).await;
+    peer.rpc(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":modern_meta()}}),
+        json!({"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}),
+    )
+    .await;
+    peer.finish(false).await;
+}
+
+#[tokio::test]
+async fn unread_large_reply_does_not_obstruct_cancellation_or_eof_cleanup() {
+    let mut peer = Connector::start().await;
+    peer.initialize(json!({}))
+        .await
+        .respond(StatusCode::METHOD_NOT_ALLOWED);
+    let _outstanding = peer.post(call(1, "get_totals")).await;
+    peer.post(call(2, "get_activity_streams")).await.respond(Json(json!({
+        "jsonrpc":"2.0", "id":2, "result":{"content":[{"type":"text","text":"x".repeat(1024 * 1024)}]}
+    })));
+    assert!(
+        !bounded(peer.output.get_mut().fill_buf())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    peer.post(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}))
+        .await
+        .respond(StatusCode::ACCEPTED);
+    peer.input.shutdown().await.unwrap();
+    peer.http(Method::DELETE)
+        .await
+        .respond(StatusCode::NO_CONTENT);
+    bounded(peer.bridge).await.unwrap().unwrap();
+    peer.server.abort();
+}
+
+#[tokio::test]
+async fn desktop_auth_failure_exits_even_when_parent_keeps_stdin_open() {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    const CHILD: &str = "INTERVALS_TEST_DESKTOP_STDIO";
+    if std::env::var_os(CHILD).is_some() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, mut config) = super::settings(TOKEN).unwrap();
+        config.uri = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        let app = Router::new().fallback(|| async { StatusCode::UNAUTHORIZED });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = super::relay(std::io::stdin(), std::io::stdout(), client, config, TOKEN).await;
+        assert!(result.is_err());
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "official::tests::desktop_auth_failure_exits_even_when_parent_keeps_stdin_open",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":VERSION,"clientInfo":{"name":"host","version":"2"},"capabilities":{}}});
+    input
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(bounded(child.wait()).await.unwrap().success());
+    drop(input);
+}
+
+#[tokio::test]
+async fn rejected_probe_does_not_dispatch_the_pending_tool_call() {
+    let mut peer = Connector::start().await;
+    let mut request = call(1, "delete_activity");
+    request["params"]["_meta"] = modern_meta();
+    peer.send(&request).await;
+    let probe = peer.http(Method::POST).await;
+    let message: Value = serde_json::from_slice(&probe.body).unwrap();
+    assert_eq!(message["method"], "server/discover");
+    assert_eq!(message["params"], json!({"_meta":modern_meta()}));
+    probe.respond(Json(json!({"jsonrpc":"2.0","id":message["id"],"result":{
+        "resultType":"complete", "supportedVersions":[VERSION],
+        "capabilities":{}, "ttlMs":0, "cacheScope":"private"
+    }})));
+    peer.finish(true).await;
+}
+
+#[tokio::test]
+async fn initialization_error_is_delivered_before_termination() {
+    let mut peer = Connector::start().await;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":VERSION,"clientInfo":{"name":"host","version":"2"},"capabilities":{}}});
+    let error = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unsupported"}});
+    peer.post(request).await.respond(Json(error.clone()));
+    peer.expect(&error).await;
+    peer.finish(true).await;
+}
+
+#[tokio::test]
+async fn incomplete_sse_with_an_event_id_resumes_by_get_never_reposting_the_call() {
+    let mut peer = Connector::start().await;
+    peer.initialize(json!({}))
+        .await
+        .respond(StatusCode::METHOD_NOT_ALLOWED);
+    peer.post(call(1, "schedule_workout")).await.respond((
+        [("content-type", "text/event-stream")],
+        "id: cursor-1\ndata: \n\n",
+    ));
+    let resume = peer.http(Method::GET).await;
+    assert_eq!(resume.headers["last-event-id"], "cursor-1");
+    let reply = json!({"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":true}});
+    resume.sse().send(reply.clone()).unwrap();
+    peer.expect(&reply).await;
+    peer.finish(false).await;
+}
+
+#[tokio::test]
+async fn legacy_post_limits_json_and_sse_before_decoding() {
+    for content_type in ["application/json", "text/event-stream"] {
+        let mut peer = Connector::with_body_limit(512).await;
+        peer.initialize(json!({}))
+            .await
+            .respond(StatusCode::METHOD_NOT_ALLOWED);
+        let reply = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"x".repeat(1024)}]}});
+        let body = if content_type == "text/event-stream" {
+            format!("data: {reply}\n\n")
+        } else {
+            reply.to_string()
+        };
+        peer.post(call(1, "get_activity_streams"))
+            .await
+            .respond(([("content-type", content_type)], body));
+        peer.finish(true).await;
+    }
+}
+
+#[tokio::test]
+async fn missing_stateless_context_or_legacy_task_cannot_be_silently_dispatched() {
+    for legacy_task in [false, true] {
+        let mut peer = Connector::start().await;
+        let mut request = call(1, "delete_activity");
+        if legacy_task {
+            request["params"]["_meta"] = modern_meta();
+            request["params"]["task"] = json!({"ttl":120000});
+        }
+        peer.send(&request).await;
+        peer.expect(&json!({"jsonrpc":"2.0","id":1,"error":{
+            "code":-32602, "message":"Stateless MCP requires 2026-07-28 metadata. For task parameters start with initialize."
+        }})).await;
+        peer.finish(true).await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_client_discovery_may_switch_to_a_lossless_legacy_handshake() {
+    let mut peer = Connector::start().await;
+    peer.rpc(
+        json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":modern_meta()}}),
+        json!({"resultType":"complete", "supportedVersions":[VERSION],
+            "capabilities":{}, "ttlMs":0, "cacheScope":"private"}),
+    )
+    .await;
+    peer.initialize(json!({"tasks":{"list":{}}}))
+        .await
+        .respond(StatusCode::METHOD_NOT_ALLOWED);
+    peer.finish(false).await;
+}
+
+#[tokio::test]
+async fn pipelined_input_cannot_mask_eof_during_a_stalled_initialized_post() {
+    let mut peer = Connector::start().await;
+    let _stalled = peer.handshake(json!({})).await;
+    for id in 2..5 {
+        peer.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}))
+            .await;
+    }
+    peer.finish(false).await;
 }
