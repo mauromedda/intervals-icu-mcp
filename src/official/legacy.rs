@@ -46,7 +46,7 @@ pub(super) struct Session<'a> {
     output: &'a Output<'a>,
     id: Option<Arc<str>>,
     headers: HashMap<HeaderName, HeaderValue>,
-    init_ping_ids: Arc<Mutex<HashSet<RequestId>>>,
+    init_ping_ids: Arc<Mutex<Option<HashSet<RequestId>>>>,
 }
 
 impl<'a> Session<'a> {
@@ -61,7 +61,7 @@ impl<'a> Session<'a> {
             output,
             id: None,
             headers: HashMap::new(),
-            init_ping_ids: Arc::default(),
+            init_ping_ids: Arc::new(Mutex::new(Some(HashSet::new()))),
         }
     }
 
@@ -106,11 +106,12 @@ impl<'a> Session<'a> {
                     if negotiated && message["method"] == "notifications/initialized"
                         && message.get("id").is_none()
                     {
+                        *self.init_ping_ids.lock().await = None;
                         break message;
                     }
                     let id = RequestId::deserialize(&message["id"])?;
                     let is_reply = message.get("method").is_none()
-                        && self.init_ping_ids.lock().await.remove(&id);
+                        && self.init_ping_ids.lock().await.as_mut().is_some_and(|ids| ids.remove(&id));
                     ensure!(is_reply || message["method"] == "ping", "expected ping or ping reply");
                     ensure!(pings.len() < MAX_PENDING_POSTS, "too many pending pings");
                     let session = self.clone();
@@ -309,16 +310,15 @@ impl<'a> Session<'a> {
                     if request && message.get("method").is_none() {
                         return Ok(message);
                     }
-                    // Before version negotiation the server may request a ping,
-                    // but not elicitation or other interactive operations.
-                    if self.headers.is_empty()
-                        && let Some(id) = request_id(&message)?
+                    // Negotiating a version doesn't end initialization. Even an
+                    // in-flight ping stream must observe the same notification gate.
+                    if let Some(id) = request_id(&message)?
+                        && let Some(ids) = self.init_ping_ids.lock().await.as_mut()
                     {
                         ensure!(
                             message["method"] == "ping",
                             "unexpected initialization request"
                         );
-                        let mut ids = self.init_ping_ids.lock().await;
                         ensure!(
                             ids.len() < MAX_PENDING_POSTS && ids.insert(id),
                             "invalid pending ping"
