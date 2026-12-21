@@ -76,7 +76,7 @@ jobs:
         with:
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
-      - name: Build native release binary
+      - name: Run native stdio tests and build release binary
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           [[ $(rustc --print host-tuple) == "$TARGET" ]]
@@ -85,6 +85,8 @@ jobs:
           if [[ "$TARGET" == x86_64-pc-windows-msvc ]]; then
             export AWS_LC_SYS_PREBUILT_NASM=1
           fi
+          cargo test --locked --release --target "$TARGET" --test stdio
+          # Build last so the archive never picks up test-only dependency features.
           cargo build --locked --release --target "$TARGET" --bin intervals-icu-mcp
       - name: Package and test the extracted CLI and MCP stdio server
         env:

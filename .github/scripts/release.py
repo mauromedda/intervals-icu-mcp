@@ -14,6 +14,19 @@ import tomllib
 import zipfile
 
 BINARY = "intervals-icu-mcp"
+REQUIRED_TOOLS = {
+    "describe_operation",
+    "describe_schema",
+    "get_activity",
+    "get_athlete",
+    "list_activities",
+    "list_events",
+    "list_wellness",
+    "read_operation",
+    "search_operations",
+    "training_summary",
+    "write_operation",
+}
 
 
 def release_tag(version: str, event: str, ref: str) -> str:
@@ -114,8 +127,9 @@ def smoke_stdio(server, version: str) -> None:
         raise ValueError("wrong MCP server or version")
     send({"method": "notifications/initialized"})
     tools = request(2, "tools/list", {})["tools"]
-    if not any(tool["name"] == "search_operations" for tool in tools):
-        raise ValueError("missing MCP catalog tool")
+    missing = REQUIRED_TOOLS - {tool["name"] for tool in tools}
+    if missing:
+        raise ValueError(f"missing MCP tools: {', '.join(sorted(missing))}")
 
 
 def checksums(dist: Path, tag: str) -> None:

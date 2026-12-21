@@ -120,11 +120,12 @@ Actions artifacts, not public Releases.
 
 The Linux check runs the offline release tests (`python3 -B tests/release_workflow.py`, Python
 3.11+), formatting, Clippy and all locked Cargo tests. The workflow pins Rust for consistency.
-Each [hosted runner](https://github.com/actions/runner-images#available-images) builds its own
-native target with `--locked`, then extracts the archive into a fresh directory and checks
-`--version`, `--help`, MCP `initialize` and `tools/list` with no credentials. Windows ARM64 uses
-the image's MSVC and clang-cl tools. The locked `aws-lc-sys` supports bundled NASM objects as a
-fallback on Windows x64 only. No signing keys, Intervals account or personal token are needed.
+Each [hosted runner](https://github.com/actions/runner-images#available-images) runs the stdio
+integration tests and builds its native release binary with `--locked`. It extracts the archive
+into a fresh directory and checks `--version`, `--help`, MCP `initialize` and all 11 required
+`tools/list` names without credentials. Windows ARM64 uses the image's MSVC and clang-cl tools.
+The locked `aws-lc-sys` supports bundled NASM objects as a fallback on Windows x64 only.
+No signing keys, Intervals account or personal token are needed.
 
 ## Maintainers: publish a version
 

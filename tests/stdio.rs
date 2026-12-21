@@ -10,6 +10,12 @@ use tokio::{
 fn binary() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_intervals-icu-mcp"));
     command.env_clear().kill_on_drop(true);
+    // Windows may need SystemRoot to load side-by-side assemblies in the child.
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows SystemRoot is required"),
+    );
     command
 }
 
