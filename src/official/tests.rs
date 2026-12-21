@@ -765,6 +765,39 @@ async fn initialization_result_and_ping_reply_can_cross_in_flight() {
 }
 
 #[tokio::test]
+async fn negotiated_client_ping_tracks_server_pings_until_initialized() {
+    let (mut peer, events, result, pong) = initializing_with_ping().await;
+    peer.post(pong).await.respond(StatusCode::ACCEPTED);
+    events.send(result.clone()).unwrap();
+    peer.expect(&result).await;
+
+    let client_ping = peer
+        .post(json!({"jsonrpc":"2.0","id":2,"method":"ping"}))
+        .await;
+    assert_eq!(client_ping.headers["mcp-protocol-version"], VERSION);
+    let stream = client_ping.sse();
+    for id in ["before", "crossing"] {
+        let ping = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+        stream.send(ping.clone()).unwrap();
+        peer.expect(&ping).await;
+    }
+    peer.post(json!({"jsonrpc":"2.0","id":"before","result":{}}))
+        .await
+        .respond(StatusCode::ACCEPTED);
+    let ready = peer
+        .post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .await;
+    peer.post(json!({"jsonrpc":"2.0","id":"crossing","result":{}}))
+        .await
+        .respond(StatusCode::ACCEPTED);
+    ready.respond(StatusCode::ACCEPTED);
+    let reply = json!({"jsonrpc":"2.0","id":2,"result":{}});
+    stream.send(reply.clone()).unwrap();
+    peer.expect(&reply).await;
+    peer.finish(false).await;
+}
+
+#[tokio::test]
 async fn initialization_ping_does_not_open_the_gate_for_tool_calls() {
     let (mut peer, _events, _, _) = initializing_with_ping().await;
     peer.send(&call(2, "delete_activity")).await;
