@@ -1,7 +1,11 @@
 //! Preserve the complete legacy wire objects. rmcp 3.7's typed responses omit
 //! execution.taskSupport and its typed tools/call drops the task parameter.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Result, bail, ensure};
 use futures_util::{
@@ -29,18 +33,20 @@ use serde::Deserialize;
 use serde_json::Value;
 use sse_stream::{Sse, SseStream};
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{Mutex, Semaphore, mpsc},
     time::{sleep, timeout},
 };
 
 use super::{MAX_PENDING_POSTS, Output, transport_error};
 
+#[derive(Clone)]
 pub(super) struct Session<'a> {
     client: &'a Client,
     config: &'a StreamableHttpClientTransportConfig,
     output: &'a Output<'a>,
     id: Option<Arc<str>>,
     headers: HashMap<HeaderName, HeaderValue>,
+    init_ping_ids: Arc<Mutex<HashSet<RequestId>>>,
 }
 
 impl<'a> Session<'a> {
@@ -55,6 +61,7 @@ impl<'a> Session<'a> {
             output,
             id: None,
             headers: HashMap::new(),
+            init_ping_ids: Arc::default(),
         }
     }
 
@@ -80,7 +87,41 @@ impl<'a> Session<'a> {
         if let Some(id) = response.headers().get(HEADER_SESSION_ID) {
             self.id = Some(id.to_str()?.into());
         }
-        let reply = self.response(response, &init["id"]).await?;
+        // A server can wait for a ping reply on the initialization SSE stream.
+        // Keep polling that same stream while the ping POSTs are in flight.
+        // Each POST uses the session headers available when it was received.
+        let initial = self.clone();
+        let mut reply = std::pin::pin!(initial.response(response, &init["id"]));
+        let mut pings = FuturesUnordered::new();
+        let mut negotiated = false;
+        let ready = loop {
+            tokio::select! {
+                result = &mut reply, if !negotiated => {
+                    self.negotiate(result?).await?;
+                    negotiated = true;
+                }
+                Some(result) = pings.next(), if !pings.is_empty() => result?,
+                message = input.recv() => {
+                    let message = message.ok_or_else(transport_error)?;
+                    if negotiated && message["method"] == "notifications/initialized"
+                        && message.get("id").is_none()
+                    {
+                        break message;
+                    }
+                    let id = RequestId::deserialize(&message["id"])?;
+                    let is_reply = message.get("method").is_none()
+                        && self.init_ping_ids.lock().await.remove(&id);
+                    ensure!(is_reply || message["method"] == "ping", "expected ping or ping reply");
+                    ensure!(pings.len() < MAX_PENDING_POSTS, "too many pending pings");
+                    let session = self.clone();
+                    pings.push(async move { session.exchange(message).await });
+                }
+            }
+        };
+        self.forward(ready, input, pings).await
+    }
+
+    async fn negotiate(&mut self, reply: Value) -> Result<()> {
         if reply.get("error").is_some() {
             self.output.send(reply).await?;
             return Err(transport_error());
@@ -98,31 +139,36 @@ impl<'a> Session<'a> {
             HeaderName::from_bytes(HEADER_MCP_PROTOCOL_VERSION.as_bytes())?,
             HeaderValue::from_str(version)?,
         );
-        self.output.send(reply).await?;
-        let ready = input.recv().await.ok_or_else(transport_error)?;
-        ensure!(
-            ready["method"] == "notifications/initialized" && ready.get("id").is_none(),
-            "expected initialized notification"
-        );
-        self.exchange(ready).await?;
-        self.forward(input).await
+        self.output.send(reply).await
     }
 
-    async fn forward(&self, input: &mut mpsc::Receiver<Value>) -> Result<()> {
-        let slots = Semaphore::new(self.config.max_concurrent_requests);
+    async fn forward(
+        &self,
+        ready: Value,
+        input: &mut mpsc::Receiver<Value>,
+        mut pings: FuturesUnordered<impl Future<Output = Result<()>>>,
+    ) -> Result<()> {
+        // A delayed ping reply can arrive even after notifications/initialized.
+        // Gate ordinary requests on its acceptance, not control traffic.
+        let slots = Semaphore::new(0);
         let mut posts = FuturesUnordered::new();
         let mut pending = HashMap::<RequestId, AbortHandle>::new();
-        let mut notifications = std::pin::pin!(self.events(None));
+        let mut notifications = std::pin::pin!(async {
+            self.exchange(ready).await?;
+            slots.add_permits(self.config.max_concurrent_requests);
+            self.events(None).await
+        });
         loop {
             tokio::select! {
                 result = &mut notifications => return result.map(|_| ()),
+                Some(result) = pings.next(), if !pings.is_empty() => result?,
                 Some((id, result)) = posts.next(), if !posts.is_empty() => {
                     if let Some(id) = id { pending.remove(&id); }
                     if let Ok(result) = result { result?; }
                 }
                 message = input.recv() => {
                     let message = message.ok_or_else(transport_error)?;
-                    ensure!(posts.len() < MAX_PENDING_POSTS, "too many pending requests");
+                    ensure!(posts.len() + pings.len() < MAX_PENDING_POSTS, "too many pending requests");
                     if message["method"] == "notifications/cancelled" {
                         let id = RequestId::deserialize(&message["params"]["requestId"])?;
                         if let Some(handle) = pending.get(&id) { handle.abort(); }
@@ -262,6 +308,21 @@ impl<'a> Session<'a> {
                 if let Some(message) = event_message(event)? {
                     if request && message.get("method").is_none() {
                         return Ok(message);
+                    }
+                    // Before version negotiation the server may request a ping,
+                    // but not elicitation or other interactive operations.
+                    if self.headers.is_empty()
+                        && let Some(id) = request_id(&message)?
+                    {
+                        ensure!(
+                            message["method"] == "ping",
+                            "unexpected initialization request"
+                        );
+                        let mut ids = self.init_ping_ids.lock().await;
+                        ensure!(
+                            ids.len() < MAX_PENDING_POSTS && ids.insert(id),
+                            "invalid pending ping"
+                        );
                     }
                     self.output.send(message).await?;
                 }
