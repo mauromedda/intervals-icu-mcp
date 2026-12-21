@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: '1.99.1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+      (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created &&
+       !github.event.deleted && !github.event.forced)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a default-branch commit and matching package version for tags
+        id: version
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ $(git rev-parse "$GITHUB_REF^{commit}") == "$commit" ]]
+            git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH"
+          fi
+          tag=$(python3 .github/scripts/release.py tag)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - run: python3 -B tests/release_workflow.py
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {runner: macos-15, target: aarch64-apple-darwin}
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: Build native release binary
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          [[ $(rustc --print host-tuple) == "$TARGET" ]]
+          cmake --version
+          # aws-lc-sys ships a NASM fallback for Windows x64 only. ARM64 uses clang-cl.
+          if [[ "$TARGET" == x86_64-pc-windows-msvc ]]; then
+            export AWS_LC_SYS_PREBUILT_NASM=1
+          fi
+          cargo build --locked --release --target "$TARGET" --bin intervals-icu-mcp
+      - name: Package and test the extracted CLI and MCP stdio server
+        env:
+          PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        run: '"$PYTHON" .github/scripts/release.py package'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/*
+          archive: false
+          if-no-files-found: error
+
+  checksums:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Require all six archives and verify SHA256SUMS
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          python3 .github/scripts/release.py checksums
+          cd dist || exit 1
+          sha256sum --check --strict SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/SHA256SUMS
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build, checksums]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.event.created &&
+      !github.event.deleted && !github.event.forced && github.ref_name == needs.check.outputs.tag
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # No source checkout or execution of build output in the write-enabled job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Recheck artifacts, tag and release before creating a new release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          shopt -s nullglob
+          archives=(intervals-icu-mcp-"$GITHUB_REF_NAME"-*.tar.gz intervals-icu-mcp-"$GITHUB_REF_NAME"-*.zip)
+          [[ ${#archives[@]} -eq 6 ]]
+          sha256sum --check --strict SHA256SUMS
+          current=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          [[ "$current" == "$COMMIT" ]]
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace it.' >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "[Installation and verification]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_REF_NAME/docs/releases.md)" \
+            --generate-notes SHA256SUMS "${archives[@]}"
