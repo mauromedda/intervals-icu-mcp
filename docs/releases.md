@@ -20,7 +20,9 @@ release, not GitHub's automatic source archives. The commands below do this for 
 
 Linux builds use glibc on Ubuntu 24.04, not musl; older distributions may need a source build.
 Windows may need Microsoft's [Visual C++ runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
-Each archive contains the executable at its root, `README.md` and `docs/releases.md`.
+Each archive contains the executable at its root, `README.md`, `docs/releases.md` and
+`THIRD-PARTY-NOTICES.txt`. Keep the notices with any copy you redistribute. They cover
+third-party dependencies, not a license grant for this project.
 The checksums detect damaged or mismatched downloads, not a compromised publisher. There is
 no Developer ID notarization or Windows code signing. If your system blocks a binary, don't
 disable its protections; review and build the source instead.
@@ -118,14 +120,55 @@ produces six archives and `SHA256SUMS` under **Artifacts**. Download into one di
 `sha256sum --check SHA256SUMS` (macOS: `shasum -a 256 -c SHA256SUMS`). These are temporary
 Actions artifacts, not public Releases.
 
-The Linux check runs the offline release tests (`python3 -B tests/release_workflow.py`, Python
-3.11+), formatting, Clippy and all locked Cargo tests. The workflow pins Rust for consistency.
+The Linux check runs the release tests (Python 3.11+), including locked notice generation for
+all six targets, formatting, Clippy and all locked Cargo tests. The workflow pins Rust for consistency.
 Each [hosted runner](https://github.com/actions/runner-images#available-images) runs the stdio
 integration tests and builds its native release binary with `--locked`. It extracts the archive
 into a fresh directory and checks `--version`, `--help`, MCP `initialize` and all 11 required
 `tools/list` names without credentials. Windows ARM64 uses the image's MSVC and clang-cl tools.
 The locked `aws-lc-sys` supports bundled NASM objects as a fallback on Windows x64 only.
 No signing keys, Intervals account or personal token are needed.
+
+## Maintainers: reproduce and review third-party notices
+
+From the repository root with the workflow's Rust toolchain, generate a review copy for any
+listed target. No cross-compiler is needed. Cargo may fetch missing locked crates; set
+`CARGO_NET_OFFLINE=true` only if all required sources are cached.
+
+```bash
+mkdir -p target
+target=x86_64-unknown-linux-gnu
+python3 -B .github/scripts/notices.py "$target" > "target/$target.notices"
+sha256sum "target/$target.notices"  # macOS: shasum -a 256
+```
+
+The generator uses `cargo metadata --locked --format-version 1 --filter-platform <target>`.
+It includes every resolved crate except the project itself, conservatively including build,
+test and optional dependencies. It groups identical texts from crate license and attribution
+files, including nested files, and collects source notices such as AWS-LC's ISC copyrights
+and bundled Jitter Entropy terms. It doesn't substitute SPDX names for missing licenses.
+
+Packaging regenerates the file in memory and requires a reviewed SHA-256 for that target.
+After dependency changes, compare the six outputs with the previous revision and inspect
+changed crates for additional license files, `NOTICE`, bundled code and inline attributions.
+File and comment matching cannot decide licensing obligations. Fix missing coverage before
+updating `REVIEWED` in `.github/scripts/notices.py`; don't just refresh hashes. Commit the
+reviewed hash changes with the lockfile, not the generated files. Run the offline fixture
+suite with `python3 -B tests/release_workflow.py`, or the full CI check with
+`RELEASE_TEST_LOCKED_NOTICES=1 python3 -B tests/release_workflow.py`.
+
+To reproduce a native package locally (Bash, Linux or macOS), use the matching tag and an
+empty `dist/`. Remap compiler source paths as in CI to avoid embedding local directories in
+Rust diagnostics. On Windows follow the workflow's Git Bash path conversion and NASM setup.
+
+```bash
+set -e
+export TAG=v0.2.0 TARGET=$(rustc --print host-tuple)
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo"$'\x1f'"--remap-path-prefix=$PWD=workspace"
+cargo build --locked --release --target "$TARGET" --bin intervals-icu-mcp
+python3 -B .github/scripts/release.py package
+```
 
 ## Maintainers: publish a version
 

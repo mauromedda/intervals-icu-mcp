@@ -1,6 +1,7 @@
-"""Offline helpers for .github/workflows/release.yml. Python 3.11+, stdlib only."""
+"""Helpers for .github/workflows/release.yml. Python 3.11+ stdlib and Cargo."""
 
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import tempfile
 import threading
 import tomllib
 import zipfile
+
+import notices
 
 BINARY = "intervals-icu-mcp"
 REQUIRED_TOOLS = {
@@ -46,6 +49,8 @@ def archive_name(tag: str, target: str) -> str:
 
 
 def build_archive(root: Path, tag: str, target: str) -> Path:
+    notice_name = "THIRD-PARTY-NOTICES.txt"
+    notice = notices.reviewed(root, target)
     archive = root / "dist" / archive_name(tag, target)
     archive.parent.mkdir(exist_ok=True)
     windows = archive.suffix == ".zip"
@@ -59,10 +64,18 @@ def build_archive(root: Path, tag: str, target: str) -> Path:
         with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as package:
             for name, source in files.items():
                 package.write(source, name)
+            package.writestr(notice_name, notice)
     else:
         with tarfile.open(archive, "x:gz") as package:
             for name, source in files.items():
-                package.add(source, name)
+                info = package.gettarinfo(source, name)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                with source.open("rb") as stream:
+                    package.addfile(info, stream)
+            info = tarfile.TarInfo(notice_name)
+            info.size = len(notice)
+            package.addfile(info, BytesIO(notice))
     return archive
 
 

@@ -10,9 +10,11 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github/scripts"))
+import notices
 import release
 
 
@@ -25,6 +27,99 @@ TARGETS = (
     "aarch64-pc-windows-msvc",
     "x86_64-pc-windows-msvc",
 )
+
+
+class ThirdPartyNotices(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.crate = self.root / "crate"
+        self.crate.mkdir()
+        self.package = {
+            "name": "first", "version": "1.2.3", "license": "MIT", "license_file": None,
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "manifest_path": str(self.crate / "Cargo.toml"),
+        }
+
+    def test_verbatim_deduplicated_notices_without_build_paths(self):
+        text = b"Copyright One and Two\r\nPermission and disclaimer. \r\n"
+        (self.crate / "license-mit").write_bytes(text)
+        (self.crate / "NOTICE.md").write_bytes(b"Attribution")
+        (self.crate / "src").mkdir()
+        (self.crate / "src/LICENSE.other").write_bytes(b"Bundled terms")
+        (self.crate / "src/lib.rs").write_bytes(
+            b"// Copyright Three\n// SPDX-License-Identifier: ISC\nfn private() {}"
+        )
+        second = self.root / "second"
+        second.mkdir()
+        (second / "terms").write_bytes(text)
+        packages = [self.package, dict(
+            self.package, name="second", license=None,
+            manifest_path=str(second / "Cargo.toml"), license_file="terms",
+        )]
+        result = notices.render(packages)
+        self.assertEqual(result, notices.render(packages[::-1]))
+        self.assertEqual(result.count(text), 1)
+        for entry in [b"first 1.2.3", b"second 1.2.3", b"Attribution", b"Bundled terms",
+                      b"Copyright Three", b"SPDX-License-Identifier: ISC"]:
+            self.assertIn(entry, result)
+        self.assertNotIn(str(self.root).encode(), result)
+        self.assertNotIn(b"fn private", result)
+
+    def test_missing_license_and_changed_secondary_notice_stop_packaging(self):
+        target = TARGETS[0]
+        (self.crate / "NOTICE").write_bytes(b"Attribution")
+        with patch.object(notices, "locked_packages", return_value=[self.package]):
+            with self.assertRaisesRegex(ValueError, "first 1.2.3"):
+                release.build_archive(self.root, TAG, target)
+            (self.crate / "LICENSE").write_bytes(b" \n")
+            with self.assertRaisesRegex(ValueError, "first 1.2.3"):
+                release.build_archive(self.root, TAG, target)
+            (self.crate / "LICENSE").write_bytes(b"Copyright and terms")
+            approved = hashlib.sha256(notices.render([self.package])).hexdigest()
+            (self.crate / "NOTICE").unlink()
+            with patch.dict(notices.REVIEWED, {target: approved}):
+                with self.assertRaisesRegex(ValueError, "review"):
+                    release.build_archive(self.root, TAG, target)
+        self.assertFalse((self.root / "dist" / release.archive_name(TAG, target)).exists())
+
+    def test_declared_license_must_be_present_inside_the_crate(self):
+        (self.root / "private").write_text("not a license")
+        (self.crate / "LICENSE").write_bytes(b"Other license")
+        for name in ["missing", "../private", str(self.root / "private")]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                notices.render([dict(self.package, license_file=name)])
+
+    @unittest.skipUnless(os.environ.get("RELEASE_TEST_LOCKED_NOTICES"), "requires Cargo crate sources")
+    def test_locked_crate_notices_for_each_release_target(self):
+        root = Path(__file__).resolve().parents[1]
+        for target in TARGETS:
+            with self.subTest(target=target):
+                packages = notices.locked_packages(root, target)
+                result = notices.render(packages)
+                self.assertEqual(hashlib.sha256(result).hexdigest(), notices.REVIEWED[target])
+                sources = {p["name"]: Path(p["manifest_path"]).parent for p in packages}
+                platform_notice = {
+                    "darwin": ("security-framework", "THIRD_PARTY"),
+                    "gnu": ("linux-raw-sys", "COPYRIGHT"),
+                    "msvc": ("windows-sys", "license-mit"),
+                }[target.split("-")[-1]]
+                for name, path in [
+                    platform_notice, ("subtle", "LICENSE"), ("tokio", "LICENSE"), ("aws-lc-rs", "LICENSE"),
+                    ("aws-lc-sys", "LICENSE"), ("aws-lc-sys", "aws-lc/third_party/fiat/LICENSE"),
+                    ("matchit", "LICENSE.httprouter"), ("tracing-core", "src/spin/LICENSE"),
+                    ("cfg_aliases", "NOTICES.md"), ("atomic-waker", "LICENSE-THIRD-PARTY"),
+                ]:
+                    self.assertTrue((sources[name] / path).read_bytes() in result, f"{name}: {path}")
+                for attribution in [
+                    "Copyright 2018 Trent Clarke.", "Joshua E. Hill", "Dmitry Vyukov",
+                    "Copyright © 2005-2020 Rich Felker", "Rafael Fernández López",
+                ]:
+                    self.assertTrue(attribution.encode() in result, attribution)
+                self.assertEqual(result.count(b"AWS Libcrypto (AWS-LC)"), 1)
+                self.assertNotIn(release.BINARY, sources)
+                self.assertFalse(str(sources["tokio"].parent).encode() in result)
 
 
 class ReleaseWorkflow(unittest.TestCase):
@@ -99,20 +194,26 @@ class ReleaseWorkflow(unittest.TestCase):
             if not windows and os.name == "posix":
                 source.chmod(0o755)
             source.with_suffix(".pdb").write_bytes(b"not for release")
-            archive = release.build_archive(root, TAG, target)
+            notice = b"Copyright and redistribution terms for " + target.encode()
+            with patch.object(notices, "reviewed", return_value=notice) as generate:
+                archive = release.build_archive(root, TAG, target)
+                generate.assert_called_once_with(root, target)
             ext = "zip" if windows else "tar.gz"
             self.assertEqual(archive.name, f"intervals-icu-mcp-{TAG}-{target}.{ext}")
-            members = [exe, "README.md", "docs/releases.md"]
+            members = [exe, "README.md", "docs/releases.md", "THIRD-PARTY-NOTICES.txt"]
             if windows:
                 with zipfile.ZipFile(archive) as package:
                     self.assertCountEqual(package.namelist(), members)
                     self.assertEqual(package.read(exe), source.read_bytes())
+                    self.assertEqual(package.read("THIRD-PARTY-NOTICES.txt"), notice)
             else:
                 with tarfile.open(archive, "r:gz") as package:
                     self.assertCountEqual(package.getnames(), members)
                     if os.name == "posix":
                         self.assertTrue(package.getmember(exe).mode & 0o111)
                     self.assertEqual(package.extractfile(exe).read(), source.read_bytes())
+                    self.assertEqual(package.extractfile("THIRD-PARTY-NOTICES.txt").read(), notice)
+                    self.assertFalse(any(m.uname or m.gname for m in package.getmembers()))
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             expected.append(f"{digest}  {archive.name}\n")
 
