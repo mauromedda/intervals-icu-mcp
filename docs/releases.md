@@ -196,5 +196,8 @@ python3 -B .github/scripts/release.py package
 4. Monitor Actions. Only a new matching tag whose commit is on the default branch can publish.
    After all gates pass, a separate job rechecks checksums and the remote tag commit.
    `gh release create --verify-tag` attaches the archives and manifest before publishing. Verify the assets
-   on the Releases page. A duplicate release isn't overwritten. For a transient failure inspect
-   any draft and rerun failed jobs; for code fixes use a fresh version and tag, not a moved tag.
+   on the Releases page. A duplicate release isn't overwritten.
+
+If publication fails, check for a draft or published release before retrying. Rerunning failed
+jobs uses the original tag's workflow, so retry only transient failures. For a workflow or code
+fix, merge the fix and release a new version with a new tag. Never move the original tag.

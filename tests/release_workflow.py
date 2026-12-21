@@ -5,6 +5,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -140,6 +141,60 @@ class ReleaseWorkflow(unittest.TestCase):
         for version in ["1.2", "01.2.3", "1.2.3-beta", "1.0.0+build", "1.2.3/extra"]:
             with self.subTest(version=version), self.assertRaises(ValueError):
                 release.release_tag(version, "push", f"refs/tags/v{version}")
+
+    @unittest.skipUnless(sys.platform == "linux", "publish uses Bash and GNU sha256sum on Linux")
+    def test_publish_checks_full_tag_ref_and_rejects_moved_tags_or_existing_releases(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/release.yml").read_text()
+        publish = workflow.split("\n  publish:\n", 1)[1].split("        run: |\n", 1)[1]
+        mock_gh = r"""
+            gh() {
+                printf '%s\n' "$@" >> calls
+                case "$1 $2" in
+                    "api "*) echo "$REMOTE_COMMIT" ;;
+                    "release view") [[ "$EXISTS" == yes ]] ;;
+                    "release create") return 0 ;;
+                    *) return 2 ;;
+                esac
+            }
+        """
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        dist = Path(temp.name)
+        archives = [release.archive_name(TAG, target) for target in TARGETS]
+        for name in archives:
+            (dist / name).touch()
+        release.checksums(dist, TAG)
+
+        repo = "owner/repo"
+        commit = "a" * 40
+        lookup = ["api", f"repos/{repo}/commits/refs/tags/{TAG}", "--jq", ".sha"]
+        view = ["release", "view", TAG]
+        create = [
+            "release", "create", TAG, "--verify-tag", "--title", TAG, "--notes",
+            f"[Installation and verification](https://github.com/{repo}/blob/{TAG}/docs/releases.md)",
+            "--generate-notes", "SHA256SUMS",
+        ]
+        for remote, exists, status, expected in [
+            (commit, "no", 0, lookup + view + create),
+            ("b" * 40, "no", 1, lookup),
+            (commit, "yes", 1, lookup + view),
+        ]:
+            with self.subTest(remote=remote, exists=exists):
+                calls = dist / "calls"
+                calls.write_text("")
+                result = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", mock_gh + publish], cwd=dist,
+                    capture_output=True, text=True, env={
+                        "GH_REPO": repo, "COMMIT": commit, "GITHUB_REF_NAME": TAG,
+                        "GITHUB_REF": f"refs/tags/{TAG}", "GITHUB_SERVER_URL": "https://github.com",
+                        "REMOTE_COMMIT": remote, "EXISTS": exists,
+                    },
+                )
+                args = calls.read_text().splitlines()
+                self.assertEqual(args[:len(expected)], expected)
+                self.assertCountEqual(args[len(expected):], archives if status == 0 else [])
+                self.assertEqual(result.returncode, status, result.stderr)
 
     def test_stdio_smoke_requires_the_expected_server_and_catalog(self):
         required = {

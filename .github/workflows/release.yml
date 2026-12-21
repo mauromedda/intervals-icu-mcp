@@ -161,7 +161,7 @@ jobs:
           archives=(intervals-icu-mcp-"$GITHUB_REF_NAME"-*.tar.gz intervals-icu-mcp-"$GITHUB_REF_NAME"-*.zip)
           [[ ${#archives[@]} -eq 6 ]]
           sha256sum --check --strict SHA256SUMS
-          current=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          current=$(gh api "repos/$GH_REPO/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)
           [[ "$current" == "$COMMIT" ]]
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo 'Release already exists; refusing to replace it.' >&2
